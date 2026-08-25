@@ -20,7 +20,6 @@ const crypto = require("crypto");
 const multer = require("multer");
 
 const app = express();
-
 const PORT = process.env.PORT || 10000;
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -151,447 +150,998 @@ const upload = multer({
 // ============================================================
 // BACKBLAZE B2 STORAGE
 // ============================================================
+//
+// IMPORTANT:
+//
+// B2_KEY_ID = Application Key ID
+// B2_APPLICATION_KEY = actual Application Key
+// B2_BUCKET_NAME = exact bucket name
+// B2_BUCKET_ID = optional but recommended
+//
+// Never expose these values to frontend.
+// ============================================================
 
 let b2AuthCache = null;
 let b2BucketCache = null;
 
-function b2Configured() {
-  return !!(
-    process.env.B2_KEY_ID &&
-    process.env.B2_APPLICATION_KEY &&
-    process.env.B2_BUCKET_NAME
+function envValue(name) {
+  const value = String(process.env[name] || "").trim();
+
+  if (
+    value.length >= 2 &&
+    (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    )
+  ) {
+    return value.slice(1, -1).trim();
+  }
+
+  return value;
+}
+
+function b2KeyId() {
+  return (
+    envValue("B2_KEY_ID") ||
+    envValue("B2_APPLICATION_KEY_ID")
   );
 }
 
+function b2ApplicationKey() {
+  return (
+    envValue("B2_APPLICATION_KEY") ||
+    envValue("B2_KEY")
+  );
+}
+
+function b2BucketName() {
+  return envValue("B2_BUCKET_NAME");
+}
+
+function b2BucketId() {
+  return envValue("B2_BUCKET_ID");
+}
+
+function b2Configured() {
+  return Boolean(
+    b2KeyId() &&
+    b2ApplicationKey() &&
+    b2BucketName()
+  );
+}
+
+function resetB2Cache() {
+  b2AuthCache = null;
+  b2BucketCache = null;
+}
+
+function b2ConfigStatus() {
+  return {
+    configured: b2Configured(),
+    keyIdPresent: Boolean(b2KeyId()),
+    applicationKeyPresent: Boolean(b2ApplicationKey()),
+    bucketNamePresent: Boolean(b2BucketName()),
+    bucketIdPresent: Boolean(b2BucketId()),
+    bucketName: b2BucketName() || null
+  };
+}
+
+// ============================================================
+// B2 AUTHORIZE
+// ============================================================
+
 async function b2Authorize(force = false) {
-  if (!b2Configured()) throw new Error("Backblaze B2 is not configured.");
-  if (!force && b2AuthCache && b2AuthCache.expiresAt > Date.now() + 60000) {
+  if (!b2Configured()) {
+    const missing = [];
+
+    if (!b2KeyId()) {
+      missing.push("B2_KEY_ID");
+    }
+
+    if (!b2ApplicationKey()) {
+      missing.push("B2_APPLICATION_KEY");
+    }
+
+    if (!b2BucketName()) {
+      missing.push("B2_BUCKET_NAME");
+    }
+
+    throw new Error(
+      `Backblaze B2 is not configured. Missing: ${missing.join(", ")}`
+    );
+  }
+
+  if (
+    !force &&
+    b2AuthCache &&
+    b2AuthCache.expiresAt > Date.now() + 60000
+  ) {
     return b2AuthCache;
   }
 
+  const keyId = b2KeyId();
+  const applicationKey = b2ApplicationKey();
+
   const basic = Buffer
-    .from(`${process.env.B2_KEY_ID}:${process.env.B2_APPLICATION_KEY}`)
+    .from(`${keyId}:${applicationKey}`, "utf8")
     .toString("base64");
 
-  const response = await fetch(
-    "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
-    { headers: { Authorization: `Basic ${basic}` } }
-  );
+  let response;
 
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.message || "Backblaze authorization failed.");
+  try {
+    response = await fetch(
+      "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Basic ${basic}`
+        }
+      }
+    );
+  } catch (error) {
+    throw new Error(
+      `Could not connect to Backblaze B2: ${error.message}`
+    );
+  }
+
+  const data =
+    await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    console.error("B2 AUTH FAILED:", {
+      httpStatus: response.status,
+      code: data.code || "",
+      message: data.message || ""
+    });
+
+    let reason =
+      data.message ||
+      data.code ||
+      `HTTP ${response.status}`;
+
+    if (
+      data.code === "bad_auth_token" ||
+      data.code === "unauthorized"
+    ) {
+      reason =
+        "Invalid Backblaze Application Key ID or Application Key. " +
+        "Use the Application Key ID and the actual Application Key, not the key name.";
+    }
+
+    throw new Error(
+      `Backblaze authorization failed: ${reason}`
+    );
+  }
+
+  if (
+    !data.authorizationToken ||
+    !data.apiUrl ||
+    !data.downloadUrl ||
+    !data.accountId
+  ) {
+    throw new Error(
+      "Backblaze authorization returned an incomplete response."
+    );
+  }
 
   b2AuthCache = {
     ...data,
-    expiresAt: Date.now() + 23 * 60 * 60 * 1000
+
+    expiresAt:
+      Date.now() +
+      23 * 60 * 60 * 1000
   };
+
   return b2AuthCache;
 }
 
-async function b2GetBucket(force = false) {
-  if (b2BucketCache && !force) return b2BucketCache;
+// ============================================================
+// B2 BUCKET
+// ============================================================
 
-  if (process.env.B2_BUCKET_ID) {
-    b2BucketCache = {
-      bucketId: process.env.B2_BUCKET_ID,
-      bucketName: process.env.B2_BUCKET_NAME
-    };
+async function b2GetBucket(force = false) {
+  if (
+    !force &&
+    b2BucketCache &&
+    b2BucketCache.bucketId &&
+    b2BucketCache.bucketName
+  ) {
     return b2BucketCache;
   }
 
-  const auth = await b2Authorize(force);
-  const response = await fetch(
-    `${auth.apiUrl}/b2api/v2/b2_list_buckets`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: auth.authorizationToken,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        accountId: auth.accountId,
-        bucketName: process.env.B2_BUCKET_NAME
-      })
-    }
-  );
+  const configuredBucketId =
+    b2BucketId();
 
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    if (response.status === 401) {
-      b2AuthCache = null;
-      return b2GetBucket(true);
-    }
-    throw new Error(data.message || "Could not find Backblaze bucket.");
+  // If bucket ID is supplied, don't call list buckets.
+  // This also works better with restricted application keys.
+  if (configuredBucketId) {
+    b2BucketCache = {
+      bucketId: configuredBucketId,
+      bucketName: b2BucketName()
+    };
+
+    return b2BucketCache;
   }
 
-  const bucket = (data.buckets || [])[0];
-  if (!bucket) throw new Error(`Backblaze bucket "${process.env.B2_BUCKET_NAME}" was not found.`);
-  b2BucketCache = bucket;
-  return bucket;
+  const auth =
+    await b2Authorize(force);
+
+  let response;
+
+  try {
+    response = await fetch(
+      `${auth.apiUrl}/b2api/v2/b2_list_buckets`,
+      {
+        method: "POST",
+
+        headers: {
+          Authorization:
+            auth.authorizationToken,
+
+          "Content-Type":
+            "application/json"
+        },
+
+        body: JSON.stringify({
+          accountId:
+            auth.accountId,
+
+          bucketName:
+            b2BucketName()
+        })
+      }
+    );
+  } catch (error) {
+    throw new Error(
+      `Could not connect to Backblaze bucket API: ${error.message}`
+    );
+  }
+
+  const data =
+    await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    if (
+      response.status === 401 &&
+      !force
+    ) {
+      resetB2Cache();
+      return b2GetBucket(true);
+    }
+
+    throw new Error(
+      data.message ||
+      data.code ||
+      "Could not find Backblaze bucket."
+    );
+  }
+
+  const bucket =
+    (data.buckets || [])[0];
+
+  if (!bucket) {
+    throw new Error(
+      `Backblaze bucket "${b2BucketName()}" was not found.`
+    );
+  }
+
+  b2BucketCache = {
+    bucketId:
+      bucket.bucketId,
+
+    bucketName:
+      bucket.bucketName
+  };
+
+  return b2BucketCache;
 }
+
+// ============================================================
+// B2 SAFE FILE NAME
+// ============================================================
 
 function b2SafeName(name) {
   return String(name || "file")
-    .replace(/[^a-zA-Z0-9._/-]/g, "-")
+    .replace(
+      /[^a-zA-Z0-9._/-]/g,
+      "-"
+    )
     .replace(/\\+/g, "/")
     .replace(/^\/+/, "")
     .substring(0, 240);
 }
 
-async function b2UploadFile(filePath, fileName, contentType) {
-  const auth = await b2Authorize();
-  const bucket = await b2GetBucket();
-  const stat = await fs.promises.stat(filePath);
+// ============================================================
+// B2 GET UPLOAD URL
+// ============================================================
 
-  const sha1 = crypto.createHash("sha1");
-  await new Promise((resolve, reject) => {
-    const stream = fs.createReadStream(filePath);
-    stream.on("data", chunk => sha1.update(chunk));
-    stream.on("end", resolve);
-    stream.on("error", reject);
-  });
+async function b2GetUploadUrl(
+  auth,
+  bucket
+) {
+  let response;
 
-  const uploadResponse = await fetch(
-    `${auth.apiUrl}/b2api/v2/b2_get_upload_url`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: auth.authorizationToken,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ bucketId: bucket.bucketId })
+  try {
+    response = await fetch(
+      `${auth.apiUrl}/b2api/v2/b2_get_upload_url`,
+      {
+        method: "POST",
+
+        headers: {
+          Authorization:
+            auth.authorizationToken,
+
+          "Content-Type":
+            "application/json"
+        },
+
+        body: JSON.stringify({
+          bucketId:
+            bucket.bucketId
+        })
+      }
+    );
+  } catch (error) {
+    throw new Error(
+      `Could not connect to Backblaze upload API: ${error.message}`
+    );
+  }
+
+  const data =
+    await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const error =
+      new Error(
+        data.message ||
+        data.code ||
+        "Could not get B2 upload URL."
+      );
+
+    error.status =
+      response.status;
+
+    error.b2Code =
+      data.code || "";
+
+    throw error;
+  }
+
+  if (
+    !data.uploadUrl ||
+    !data.authorizationToken
+  ) {
+    throw new Error(
+      "Backblaze returned an incomplete upload URL response."
+    );
+  }
+
+  return data;
+}
+
+// ============================================================
+// B2 UPLOAD FILE
+// ============================================================
+
+async function b2UploadFile(
+  filePath,
+  fileName,
+  contentType
+) {
+  if (!b2Configured()) {
+    throw new Error(
+      "Backblaze B2 is not configured on the server."
+    );
+  }
+
+  const stat =
+    await fs.promises.stat(filePath);
+
+  const sha1 =
+    crypto.createHash("sha1");
+
+  await new Promise(
+    (resolve, reject) => {
+      const stream =
+        fs.createReadStream(filePath);
+
+      stream.on(
+        "data",
+        chunk => sha1.update(chunk)
+      );
+
+      stream.on(
+        "end",
+        resolve
+      );
+
+      stream.on(
+        "error",
+        reject
+      );
     }
   );
 
-  const uploadData = await uploadResponse.json().catch(() => ({}));
-  if (!uploadResponse.ok) {
-    if (uploadResponse.status === 401) {
-      b2AuthCache = null;
-      b2BucketCache = null;
-      return b2UploadFile(filePath, fileName, contentType);
+  const sha1Hex =
+    sha1.digest("hex");
+
+  let auth =
+    await b2Authorize(false);
+
+  let bucket =
+    await b2GetBucket(false);
+
+  for (
+    let attempt = 0;
+    attempt < 2;
+    attempt++
+  ) {
+    try {
+      const uploadData =
+        await b2GetUploadUrl(
+          auth,
+          bucket
+        );
+
+      const safeName =
+        b2SafeName(fileName);
+
+      const putResponse =
+        await fetch(
+          uploadData.uploadUrl,
+          {
+            method: "POST",
+
+            headers: {
+              Authorization:
+                uploadData.authorizationToken,
+
+              "X-Bz-File-Name":
+                encodeURIComponent(
+                  safeName
+                ),
+
+              "Content-Type":
+                contentType ||
+                "application/octet-stream",
+
+              "Content-Length":
+                String(stat.size),
+
+              "X-Bz-Content-Sha1":
+                sha1Hex
+            },
+
+            body:
+              fs.createReadStream(
+                filePath
+              ),
+
+            duplex: "half"
+          }
+        );
+
+      const putData =
+        await putResponse
+          .json()
+          .catch(() => ({}));
+
+      if (!putResponse.ok) {
+        const error =
+          new Error(
+            putData.message ||
+            putData.code ||
+            "Backblaze upload failed."
+          );
+
+        error.status =
+          putResponse.status;
+
+        error.b2Code =
+          putData.code || "";
+
+        throw error;
+      }
+
+      return {
+        fileId:
+          putData.fileId,
+
+        fileName:
+          putData.fileName,
+
+        contentType:
+          contentType ||
+          "application/octet-stream",
+
+        size:
+          stat.size
+      };
+    } catch (error) {
+      const retryable =
+        error.status === 401 ||
+        error.b2Code ===
+        "expired_auth_token";
+
+      if (
+        !retryable ||
+        attempt === 1
+      ) {
+        throw error;
+      }
+
+      console.warn(
+        "B2 token expired/unauthorized. Re-authorizing once..."
+      );
+
+      resetB2Cache();
+
+      auth =
+        await b2Authorize(true);
+
+      bucket =
+        await b2GetBucket(true);
     }
-    throw new Error(uploadData.message || "Could not get B2 upload URL.");
   }
 
-  const putResponse = await fetch(uploadData.uploadUrl, {
-    method: "POST",
-    headers: {
-      Authorization: uploadData.authorizationToken,
-      "X-Bz-File-Name": encodeURIComponent(b2SafeName(fileName)),
-      "Content-Type": contentType || "application/octet-stream",
-      "Content-Length": String(stat.size),
-      "X-Bz-Content-Sha1": sha1.digest("hex")
-    },
-    body: fs.createReadStream(filePath),
-    duplex: "half"
-  });
-
-  const putData = await putResponse.json().catch(() => ({}));
-  if (!putResponse.ok) {
-    if (putResponse.status === 401) {
-      b2AuthCache = null;
-      b2BucketCache = null;
-      return b2UploadFile(filePath, fileName, contentType);
-    }
-    throw new Error(putData.message || "Backblaze upload failed.");
-  }
-
-  return {
-    fileId: putData.fileId,
-    fileName: putData.fileName,
-    contentType: contentType || "application/octet-stream",
-    size: stat.size
-  };
+  throw new Error(
+    "Backblaze upload failed."
+  );
 }
 
-async function b2DownloadStream(fileName, res) {
-  const auth = await b2Authorize();
-  const encodedPath = String(fileName)
-    .split("/")
-    .map(part => encodeURIComponent(part))
-    .join("/");
+// ============================================================
+// B2 DOWNLOAD
+// ============================================================
 
-  const url =
-    `${auth.downloadUrl}/file/${encodeURIComponent(process.env.B2_BUCKET_NAME)}/${encodedPath}`;
+async function b2DownloadStream(
+  fileName,
+  res
+) {
+  let auth =
+    await b2Authorize(false);
 
-  let response = await fetch(url, {
-    headers: { Authorization: auth.authorizationToken }
-  });
+  const safeName =
+    b2SafeName(fileName);
+
+  if (!safeName) {
+    throw new Error(
+      "Invalid Backblaze file name."
+    );
+  }
+
+  const encodedPath =
+    safeName
+      .split("/")
+      .map(part =>
+        encodeURIComponent(part)
+      )
+      .join("/");
+
+  function makeUrl(authData) {
+    return (
+      `${authData.downloadUrl}/file/` +
+      `${encodeURIComponent(
+        b2BucketName()
+      )}/` +
+      encodedPath
+    );
+  }
+
+  let response =
+    await fetch(
+      makeUrl(auth),
+      {
+        headers: {
+          Authorization:
+            auth.authorizationToken
+        }
+      }
+    );
 
   if (response.status === 401) {
-    b2AuthCache = null;
-    response = await fetch(url, {
-      headers: { Authorization: (await b2Authorize(true)).authorizationToken }
-    });
+    resetB2Cache();
+
+    auth =
+      await b2Authorize(true);
+
+    response =
+      await fetch(
+        makeUrl(auth),
+        {
+          headers: {
+            Authorization:
+              auth.authorizationToken
+          }
+        }
+      );
   }
 
-  if (!response.ok || !response.body) {
-    throw new Error("Backblaze file could not be downloaded.");
+  if (
+    !response.ok ||
+    !response.body
+  ) {
+    const text =
+      await response
+        .text()
+        .catch(() => "");
+
+    throw new Error(
+      `Backblaze file could not be downloaded (${response.status}). ${text}`
+    );
   }
 
-  const type = response.headers.get("content-type");
-  const length = response.headers.get("content-length");
-  if (type) res.setHeader("Content-Type", type);
-  if (length) res.setHeader("Content-Length", length);
-  res.setHeader("Cache-Control", "private, no-store");
+  const type =
+    response.headers.get(
+      "content-type"
+    );
 
-  const { Readable } = require("stream");
-  Readable.fromWeb(response.body).pipe(res);
+  const length =
+    response.headers.get(
+      "content-length"
+    );
+
+  if (type) {
+    res.setHeader(
+      "Content-Type",
+      type
+    );
+  }
+
+  if (length) {
+    res.setHeader(
+      "Content-Length",
+      length
+    );
+  }
+
+  res.setHeader(
+    "Cache-Control",
+    "private, no-store"
+  );
+
+  const {
+    Readable
+  } = require("stream");
+
+  Readable
+    .fromWeb(response.body)
+    .pipe(res);
 }
 
 // ============================================================
 // MONGOOSE SCHEMAS
 // ============================================================
 
-const appSchema = new mongoose.Schema(
-  {
-    name: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 150
+const appSchema =
+  new mongoose.Schema(
+    {
+      name: {
+        type: String,
+        required: true,
+        trim: true,
+        maxlength: 150
+      },
+
+      developer: {
+        type: String,
+        default: "Prep Master",
+        trim: true
+      },
+
+      category: {
+        type: String,
+        default: "Education",
+        trim: true
+      },
+
+      description: {
+        type: String,
+        default: ""
+      },
+
+      logo: {
+        type: String,
+        default: ""
+      },
+
+      logoKey: {
+        type: String,
+        default: ""
+      },
+
+      screenshots: {
+        type: [String],
+        default: []
+      },
+
+      screenshotKeys: {
+        type: [String],
+        default: []
+      },
+
+      banner: {
+        type: String,
+        default: ""
+      },
+
+      bannerKey: {
+        type: String,
+        default: ""
+      },
+
+      price: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+
+      websiteUrl: {
+        type: String,
+        default: ""
+      },
+
+      downloadUrl: {
+        type: String,
+        default: ""
+      },
+
+      appFileKey: {
+        type: String,
+        default: ""
+      },
+
+      appFileName: {
+        type: String,
+        default: ""
+      },
+
+      appFileMime: {
+        type: String,
+        default: ""
+      },
+
+      appFileSize: {
+        type: Number,
+        default: 0
+      },
+
+      accessType: {
+        type: String,
+        enum: [
+          "free",
+          "paid"
+        ],
+        default: "free"
+      },
+
+      validity: {
+        type: String,
+        default: "Lifetime"
+      },
+
+      rating: {
+        type: Number,
+        default: 4.8,
+        min: 0,
+        max: 5
+      },
+
+      downloads: {
+        type: Number,
+        default: 0
+      },
+
+      featured: {
+        type: Boolean,
+        default: false
+      },
+
+      trending: {
+        type: Boolean,
+        default: false
+      },
+
+      published: {
+        type: Boolean,
+        default: true
+      }
     },
-
-    developer: {
-      type: String,
-      default: "Prep Master",
-      trim: true
-    },
-
-    category: {
-      type: String,
-      default: "Education",
-      trim: true
-    },
-
-    description: {
-      type: String,
-      default: ""
-    },
-
-    logo: {
-      type: String,
-      default: ""
-    },
-
-    logoKey: { type: String, default: "" },
-
-    screenshots: {
-      type: [String],
-      default: []
-    },
-
-    screenshotKeys: { type: [String], default: [] },
-
-    banner: {
-      type: String,
-      default: ""
-    },
-
-    bannerKey: { type: String, default: "" },
-
-    price: {
-      type: Number,
-      default: 0,
-      min: 0
-    },
-
-    websiteUrl: {
-      type: String,
-      default: ""
-    },
-
-    downloadUrl: {
-      type: String,
-      default: ""
-    },
-
-    appFileKey: { type: String, default: "" },
-    appFileName: { type: String, default: "" },
-    appFileMime: { type: String, default: "" },
-    appFileSize: { type: Number, default: 0 },
-
-    accessType: {
-      type: String,
-      enum: ["free", "paid"],
-      default: "free"
-    },
-
-    validity: {
-      type: String,
-      default: "Lifetime"
-    },
-
-    rating: {
-      type: Number,
-      default: 4.8,
-      min: 0,
-      max: 5
-    },
-
-    downloads: {
-      type: Number,
-      default: 0
-    },
-
-    featured: {
-      type: Boolean,
-      default: false
-    },
-
-    trending: {
-      type: Boolean,
-      default: false
-    },
-
-    published: {
-      type: Boolean,
-      default: true
+    {
+      timestamps: true
     }
-  },
-  {
-    timestamps: true
-  }
-);
+  );
 
-const orderSchema = new mongoose.Schema(
-  {
-    razorpayOrderId: {
-      type: String,
-      unique: true,
-      sparse: true
+const orderSchema =
+  new mongoose.Schema(
+    {
+      razorpayOrderId: {
+        type: String,
+        unique: true,
+        sparse: true
+      },
+
+      razorpayPaymentId: {
+        type: String,
+        default: ""
+      },
+
+      appId: {
+        type:
+          mongoose.Schema.Types.ObjectId,
+        ref: "App",
+        required: true
+      },
+
+      appName: {
+        type: String,
+        default: ""
+      },
+
+      amount: {
+        type: Number,
+        required: true
+      },
+
+      currency: {
+        type: String,
+        default: "INR"
+      },
+
+      status: {
+        type: String,
+        enum: [
+          "created",
+          "paid",
+          "failed"
+        ],
+        default: "created"
+      },
+
+      customerName: {
+        type: String,
+        default: ""
+      },
+
+      customerEmail: {
+        type: String,
+        default: ""
+      },
+
+      customerPhone: {
+        type: String,
+        default: ""
+      }
     },
-
-    razorpayPaymentId: {
-      type: String,
-      default: ""
-    },
-
-    appId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "App",
-      required: true
-    },
-
-    appName: {
-      type: String,
-      default: ""
-    },
-
-    amount: {
-      type: Number,
-      required: true
-    },
-
-    currency: {
-      type: String,
-      default: "INR"
-    },
-
-    status: {
-      type: String,
-      enum: ["created", "paid", "failed"],
-      default: "created"
-    },
-
-    customerName: {
-      type: String,
-      default: ""
-    },
-
-    customerEmail: {
-      type: String,
-      default: ""
-    },
-
-    customerPhone: {
-      type: String,
-      default: ""
+    {
+      timestamps: true
     }
-  },
-  {
-    timestamps: true
-  }
-);
+  );
 
-const accessSchema = new mongoose.Schema(
-  {
-    tokenHash: {
-      type: String,
-      required: true,
-      unique: true
+const accessSchema =
+  new mongoose.Schema(
+    {
+      tokenHash: {
+        type: String,
+        required: true,
+        unique: true
+      },
+
+      orderId: {
+        type:
+          mongoose.Schema.Types.ObjectId,
+        ref: "Order",
+        required: true
+      },
+
+      appId: {
+        type:
+          mongoose.Schema.Types.ObjectId,
+        ref: "App",
+        required: true
+      },
+
+      type: {
+        type: String,
+        enum: [
+          "app",
+          "website"
+        ],
+        required: true
+      },
+
+      expiresAt: {
+        type: Date,
+        required: true
+      },
+
+      usedAt: {
+        type: Date,
+        default: null
+      }
     },
-
-    orderId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Order",
-      required: true
-    },
-
-    appId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "App",
-      required: true
-    },
-
-    type: {
-      type: String,
-      enum: ["app", "website"],
-      required: true
-    },
-
-    expiresAt: {
-      type: Date,
-      required: true
-    },
-
-    usedAt: {
-      type: Date,
-      default: null
+    {
+      timestamps: true
     }
-  },
-  {
-    timestamps: true
-  }
-);
+  );
 
-const adminSchema = new mongoose.Schema(
-  {
-    username: {
-      type: String,
-      unique: true,
-      required: true
+const adminSchema =
+  new mongoose.Schema(
+    {
+      username: {
+        type: String,
+        unique: true,
+        required: true
+      },
+
+      passwordHash: {
+        type: String,
+        required: true
+      },
+
+      secretHash: {
+        type: String,
+        required: true
+      }
     },
-
-    passwordHash: {
-      type: String,
-      required: true
-    },
-
-    secretHash: {
-      type: String,
-      required: true
+    {
+      timestamps: true
     }
-  },
-  {
-    timestamps: true
-  }
-);
+  );
 
-const settingsSchema = new mongoose.Schema(
-  {
-    key: { type: String, unique: true, default: "main" },
-    title: { type: String, default: "Prep Master" },
-    tagline: { type: String, default: "LEARN • PREPARE • SUCCEED" }
-  },
-  { timestamps: true }
-);
+const settingsSchema =
+  new mongoose.Schema(
+    {
+      key: {
+        type: String,
+        unique: true,
+        default: "main"
+      },
 
-const AppModel = mongoose.model("App", appSchema);
-const Order = mongoose.model("Order", orderSchema);
-const Access = mongoose.model("Access", accessSchema);
-const Admin = mongoose.model("Admin", adminSchema);
-const Settings = mongoose.model("Settings", settingsSchema);
+      title: {
+        type: String,
+        default: "Prep Master"
+      },
+
+      tagline: {
+        type: String,
+        default:
+          "LEARN • PREPARE • SUCCEED"
+      }
+    },
+    {
+      timestamps: true
+    }
+  );
+
+const AppModel =
+  mongoose.model(
+    "App",
+    appSchema
+  );
+
+const Order =
+  mongoose.model(
+    "Order",
+    orderSchema
+  );
+
+const Access =
+  mongoose.model(
+    "Access",
+    accessSchema
+  );
+
+const Admin =
+  mongoose.model(
+    "Admin",
+    adminSchema
+  );
+
+const Settings =
+  mongoose.model(
+    "Settings",
+    settingsSchema
+  );
 
 // ============================================================
 // RAZORPAY
@@ -608,10 +1158,14 @@ function getRazorpay() {
   }
 
   if (!razorpay) {
-    razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET
-    });
+    razorpay =
+      new Razorpay({
+        key_id:
+          process.env.RAZORPAY_KEY_ID,
+
+        key_secret:
+          process.env.RAZORPAY_KEY_SECRET
+      });
   }
 
   return razorpay;
@@ -624,11 +1178,17 @@ function getRazorpay() {
 function signAdmin(admin) {
   return jwt.sign(
     {
-      sub: admin._id.toString(),
-      username: admin.username,
+      sub:
+        admin._id.toString(),
+
+      username:
+        admin.username,
+
       role: "admin"
     },
+
     JWT_SECRET,
+
     {
       expiresIn: "12h"
     }
@@ -650,7 +1210,8 @@ function validHttpUrl(value) {
   if (!value) return true;
 
   try {
-    const u = new URL(value);
+    const u =
+      new URL(value);
 
     return (
       u.protocol === "http:" ||
@@ -662,70 +1223,116 @@ function validHttpUrl(value) {
 }
 
 function normalizeAppBody(body) {
-  const price = Number(body.price || 0);
+  const price =
+    Number(body.price || 0);
 
   return {
-    name: String(body.name || "").trim(),
+    name:
+      String(body.name || "")
+        .trim(),
 
     developer:
-      String(body.developer || "Prep Master").trim(),
+      String(
+        body.developer ||
+        "Prep Master"
+      ).trim(),
 
     category:
-      String(body.category || "Education").trim(),
+      String(
+        body.category ||
+        "Education"
+      ).trim(),
 
     description:
-      String(body.description || ""),
+      String(
+        body.description || ""
+      ),
 
     logo:
-      String(body.logo || ""),
+      String(
+        body.logo || ""
+      ),
 
     logoKey:
-      String(body.logoKey || ""),
+      String(
+        body.logoKey || ""
+      ),
 
     screenshots:
-      Array.isArray(body.screenshots)
-        ? body.screenshots.filter(Boolean)
+      Array.isArray(
+        body.screenshots
+      )
+        ? body.screenshots.filter(
+          Boolean
+        )
         : [],
 
     screenshotKeys:
-      Array.isArray(body.screenshotKeys)
-        ? body.screenshotKeys.filter(Boolean)
+      Array.isArray(
+        body.screenshotKeys
+      )
+        ? body.screenshotKeys.filter(
+          Boolean
+        )
         : [],
 
     banner:
-      String(body.banner || ""),
+      String(
+        body.banner || ""
+      ),
 
     bannerKey:
-      String(body.bannerKey || ""),
+      String(
+        body.bannerKey || ""
+      ),
 
     price,
 
     websiteUrl:
-      String(body.websiteUrl || "").trim(),
+      String(
+        body.websiteUrl || ""
+      ).trim(),
 
     downloadUrl:
-      String(body.downloadUrl || "").trim(),
+      String(
+        body.downloadUrl || ""
+      ).trim(),
 
     appFileKey:
-      String(body.appFileKey || "").trim(),
+      String(
+        body.appFileKey || ""
+      ).trim(),
 
     appFileName:
-      String(body.appFileName || "").trim(),
+      String(
+        body.appFileName || ""
+      ).trim(),
 
     appFileMime:
-      String(body.appFileMime || "").trim(),
+      String(
+        body.appFileMime || ""
+      ).trim(),
 
     appFileSize:
-      Number(body.appFileSize || 0),
+      Number(
+        body.appFileSize || 0
+      ),
 
     accessType:
-      price > 0 ? "paid" : "free",
+      price > 0
+        ? "paid"
+        : "free",
 
     validity:
-      String(body.validity || "Lifetime"),
+      String(
+        body.validity ||
+        "Lifetime"
+      ),
 
     rating:
-      Number(body.rating || 4.8),
+      Number(
+        body.rating || 4.8
+      ),
 
     featured:
       Boolean(body.featured),
@@ -742,9 +1349,14 @@ function normalizeAppBody(body) {
 // ADMIN AUTH
 // ============================================================
 
-function requireAdmin(req, res, next) {
+function requireAdmin(
+  req,
+  res,
+  next
+) {
   const header =
-    req.headers.authorization || "";
+    req.headers.authorization ||
+    "";
 
   const token =
     header.startsWith("Bearer ")
@@ -753,41 +1365,59 @@ function requireAdmin(req, res, next) {
 
   if (!token) {
     return res.status(401).json({
-      error: "Admin authentication required"
+      error:
+        "Admin authentication required"
     });
   }
 
   try {
     const decoded =
-      jwt.verify(token, JWT_SECRET);
+      jwt.verify(
+        token,
+        JWT_SECRET
+      );
 
-    if (decoded.role !== "admin") {
-      throw new Error("Forbidden");
+    if (
+      decoded.role !==
+      "admin"
+    ) {
+      throw new Error(
+        "Forbidden"
+      );
     }
 
-    req.admin = decoded;
+    req.admin =
+      decoded;
 
     next();
   } catch {
     return res.status(401).json({
-      error: "Invalid or expired admin token"
+      error:
+        "Invalid or expired admin token"
     });
   }
 }
 
 // ============================================================
-// ACCESS TOKEN AUTH
+// ACCESS AUTH
 // ============================================================
 
-async function requireAccess(req, res, next) {
+async function requireAccess(
+  req,
+  res,
+  next
+) {
   const token =
-    req.headers["x-access-token"] ||
+    req.headers[
+    "x-access-token"
+    ] ||
     req.query.token ||
     "";
 
   if (!token) {
     return res.status(401).json({
-      error: "Access token required"
+      error:
+        "Access token required"
     });
   }
 
@@ -798,24 +1428,29 @@ async function requireAccess(req, res, next) {
     const access =
       await Access.findOne({
         tokenHash,
+
         expiresAt: {
           $gt: new Date()
         },
+
         usedAt: null
       });
 
     if (!access) {
       return res.status(403).json({
-        error: "Access token expired or invalid"
+        error:
+          "Access token expired or invalid"
       });
     }
 
-    req.access = access;
+    req.access =
+      access;
 
     next();
   } catch {
     return res.status(403).json({
-      error: "Access denied"
+      error:
+        "Access denied"
     });
   }
 }
@@ -824,116 +1459,156 @@ async function requireAccess(req, res, next) {
 // HEALTH
 // ============================================================
 
-app.get("/api/health", (req, res) => {
-  res.json({
-    ok: true,
-    service: "Prep Master",
-    time: new Date().toISOString()
-  });
-});
+app.get(
+  "/api/health",
+  (req, res) => {
+    res.json({
+      ok: true,
+      service:
+        "Prep Master",
+      time:
+        new Date().toISOString()
+    });
+  }
+);
 
 // ============================================================
 // CONFIG
 // ============================================================
 
-app.get("/api/config", (req, res) => {
-  res.json({
-    razorpayKeyId:
-      process.env.RAZORPAY_KEY_ID || "",
+app.get(
+  "/api/config",
+  (req, res) => {
+    res.json({
+      razorpayKeyId:
+        process.env
+          .RAZORPAY_KEY_ID ||
+        "",
 
-    publicUrl:
-      process.env.PUBLIC_URL || ""
-  });
-});
-
-// ============================================================
-// PUBLIC WEBSITE SETTINGS
-// ============================================================
-
-app.get("/api/settings", async (req, res) => {
-  try {
-    const settings = await Settings.findOne({ key: "main" }).lean();
-    res.json(settings || {
-      title: "Prep Master",
-      tagline: "LEARN • PREPARE • SUCCEED"
+      publicUrl:
+        process.env.PUBLIC_URL ||
+        ""
     });
-  } catch {
-    res.status(500).json({ error: "Unable to load website settings." });
   }
-});
+);
+
+// ============================================================
+// PUBLIC SETTINGS
+// ============================================================
+
+app.get(
+  "/api/settings",
+  async (req, res) => {
+    try {
+      const settings =
+        await Settings.findOne({
+          key: "main"
+        }).lean();
+
+      res.json(
+        settings || {
+          title:
+            "Prep Master",
+
+          tagline:
+            "LEARN • PREPARE • SUCCEED"
+        }
+      );
+    } catch {
+      res.status(500).json({
+        error:
+          "Unable to load website settings."
+      });
+    }
+  }
+);
 
 // ============================================================
 // PUBLIC APPS
 // ============================================================
 
-app.get("/api/apps", async (req, res) => {
-  try {
-    const filter = {
-      published: true
-    };
-
-    if (
-      req.query.category &&
-      req.query.category !== "All"
-    ) {
-      filter.category =
-        req.query.category;
-    }
-
-    if (req.query.search) {
-      filter.name = {
-        $regex: req.query.search.trim(),
-        $options: "i"
+app.get(
+  "/api/apps",
+  async (req, res) => {
+    try {
+      const filter = {
+        published: true
       };
+
+      if (
+        req.query.category &&
+        req.query.category !== "All"
+      ) {
+        filter.category =
+          req.query.category;
+      }
+
+      if (req.query.search) {
+        filter.name = {
+          $regex:
+            req.query.search.trim(),
+
+          $options: "i"
+        };
+      }
+
+      const apps =
+        await AppModel.find(filter)
+          .sort({
+            featured: -1,
+            trending: -1,
+            createdAt: -1
+          })
+          .lean();
+
+      res.json(apps);
+    } catch (error) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Unable to load apps"
+      });
     }
-
-    const apps =
-      await AppModel.find(filter)
-        .sort({
-          featured: -1,
-          trending: -1,
-          createdAt: -1
-        })
-        .lean();
-
-    res.json(apps);
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: "Unable to load apps"
-    });
   }
-});
+);
 
 // ============================================================
 // SINGLE APP
 // ============================================================
 
-app.get("/api/apps/:id", async (req, res) => {
-  try {
-    const item =
-      await AppModel.findOne({
-        _id: req.params.id,
-        published: true
-      }).lean();
+app.get(
+  "/api/apps/:id",
+  async (req, res) => {
+    try {
+      const item =
+        await AppModel.findOne({
+          _id:
+            req.params.id,
 
-    if (!item) {
-      return res.status(404).json({
-        error: "App not found"
+          published:
+            true
+        }).lean();
+
+      if (!item) {
+        return res.status(404).json({
+          error:
+            "App not found"
+        });
+      }
+
+      res.json(item);
+    } catch {
+      res.status(400).json({
+        error:
+          "Invalid app id"
       });
     }
-
-    res.json(item);
-  } catch {
-    res.status(400).json({
-      error: "Invalid app id"
-    });
   }
-});
+);
 
 // ============================================================
-// CREATE PAYMENT ORDER
+// PAYMENT ORDER
 // ============================================================
 
 app.post(
@@ -949,19 +1624,26 @@ app.post(
 
       if (!appId) {
         return res.status(400).json({
-          error: "App ID is required"
+          error:
+            "App ID is required"
         });
       }
 
-      if (!customerName.trim()) {
+      if (
+        !customerName.trim()
+      ) {
         return res.status(400).json({
-          error: "Customer name is required"
+          error:
+            "Customer name is required"
         });
       }
 
-      if (!customerEmail.trim()) {
+      if (
+        !customerEmail.trim()
+      ) {
         return res.status(400).json({
-          error: "Customer email is required"
+          error:
+            "Customer email is required"
         });
       }
 
@@ -973,20 +1655,24 @@ app.post(
 
       if (!item) {
         return res.status(404).json({
-          error: "App not found"
+          error:
+            "App not found"
         });
       }
 
       if (
-        item.accessType !== "paid" ||
+        item.accessType !==
+        "paid" ||
         item.price <= 0
       ) {
         return res.status(400).json({
-          error: "This item is free"
+          error:
+            "This item is free"
         });
       }
 
-      const rp = getRazorpay();
+      const rp =
+        getRazorpay();
 
       if (!rp) {
         return res.status(503).json({
@@ -996,12 +1682,17 @@ app.post(
       }
 
       const amount =
-        Math.round(item.price * 100);
+        Math.round(
+          item.price * 100
+        );
 
       const razorpayOrder =
         await rp.orders.create({
           amount,
-          currency: "INR",
+
+          currency:
+            "INR",
+
           receipt:
             `pm_${Date.now()}`
         });
@@ -1010,15 +1701,20 @@ app.post(
         razorpayOrderId:
           razorpayOrder.id,
 
-        appId: item._id,
+        appId:
+          item._id,
 
-        appName: item.name,
+        appName:
+          item.name,
 
-        amount: item.price,
+        amount:
+          item.price,
 
-        currency: "INR",
+        currency:
+          "INR",
 
-        status: "created",
+        status:
+          "created",
 
         customerName:
           customerName.trim(),
@@ -1031,22 +1727,30 @@ app.post(
       });
 
       res.json({
-        success: true,
+        success:
+          true,
 
         orderId:
           razorpayOrder.id,
 
         amount,
 
-        currency: "INR",
+        currency:
+          "INR",
 
         keyId:
-          process.env.RAZORPAY_KEY_ID,
+          process.env
+            .RAZORPAY_KEY_ID,
 
         app: {
-          id: item._id,
-          name: item.name,
-          validity: item.validity
+          id:
+            item._id,
+
+          name:
+            item.name,
+
+          validity:
+            item.validity
         }
       });
     } catch (error) {
@@ -1089,7 +1793,8 @@ app.post(
       }
 
       if (
-        !process.env.RAZORPAY_KEY_SECRET
+        !process.env
+          .RAZORPAY_KEY_SECRET
       ) {
         return res.status(503).json({
           error:
@@ -1101,7 +1806,8 @@ app.post(
         crypto
           .createHmac(
             "sha256",
-            process.env.RAZORPAY_KEY_SECRET
+            process.env
+              .RAZORPAY_KEY_SECRET
           )
           .update(
             `${razorpay_order_id}|${razorpay_payment_id}`
@@ -1109,7 +1815,9 @@ app.post(
           .digest("hex");
 
       const expectedBuffer =
-        Buffer.from(expected);
+        Buffer.from(
+          expected
+        );
 
       const receivedBuffer =
         Buffer.from(
@@ -1146,11 +1854,15 @@ app.post(
 
       if (!order) {
         return res.status(404).json({
-          error: "Order not found"
+          error:
+            "Order not found"
         });
       }
 
-      if (order.status === "paid") {
+      if (
+        order.status ===
+        "paid"
+      ) {
         return res.status(400).json({
           error:
             "This payment has already been processed"
@@ -1160,7 +1872,8 @@ app.post(
       order.razorpayPaymentId =
         razorpay_payment_id;
 
-      order.status = "paid";
+      order.status =
+        "paid";
 
       await order.save();
 
@@ -1177,19 +1890,29 @@ app.post(
       }
 
       res.json({
-        success: true,
+        success:
+          true,
 
-        orderId: order._id,
+        orderId:
+          order._id,
 
         app: {
-          id: item._id,
-          name: item.name,
+          id:
+            item._id,
+
+          name:
+            item.name,
+
           websiteUrl:
             item.websiteUrl,
+
           downloadUrl:
             item.downloadUrl,
+
           appFileKey:
-            item.appFileKey || "",
+            item.appFileKey ||
+            "",
+
           validity:
             item.validity
         }
@@ -1209,7 +1932,7 @@ app.post(
 );
 
 // ============================================================
-// GENERATE ACCESS TOKEN
+// CREATE ACCESS TOKEN
 // ============================================================
 
 app.post(
@@ -1223,7 +1946,10 @@ app.post(
 
       if (
         !orderId ||
-        !["app", "website"].includes(type)
+        ![
+          "app",
+          "website"
+        ].includes(type)
       ) {
         return res.status(400).json({
           error:
@@ -1248,22 +1974,22 @@ app.post(
         createAccessToken();
 
       const tokenHash =
-        hashAccessToken(token);
+        hashAccessToken(
+          token
+        );
 
-      const app =
+      const item =
         await AppModel.findById(
           order.appId
         ).lean();
 
-      if (!app) {
+      if (!item) {
         return res.status(404).json({
-          error: "App not found"
+          error:
+            "App not found"
         });
       }
 
-      // Default lifetime access.
-      // If you later want 30/90/365 days,
-      // this can be controlled from admin.
       const expiresAt =
         new Date(
           Date.now() +
@@ -1276,18 +2002,26 @@ app.post(
 
       await Access.create({
         tokenHash,
-        orderId: order._id,
-        appId: app._id,
+
+        orderId:
+          order._id,
+
+        appId:
+          item._id,
+
         type,
+
         expiresAt
       });
 
       const destination =
         type === "website"
-          ? app.websiteUrl
-          : (app.appFileKey
+          ? item.websiteUrl
+          : (
+            item.appFileKey
               ? `/api/access/download?token=${encodeURIComponent(token)}`
-              : app.downloadUrl);
+              : item.downloadUrl
+          );
 
       if (!destination) {
         return res.status(400).json({
@@ -1302,11 +2036,17 @@ app.post(
           : `/api/access/download?token=${encodeURIComponent(token)}`;
 
       res.json({
-        success: true,
+        success:
+          true,
+
         token,
+
         expiresAt,
+
         type,
+
         destination,
+
         url
       });
     } catch (error) {
@@ -1327,137 +2067,378 @@ app.post(
 // PRIVATE B2 MEDIA
 // ============================================================
 
-app.get("/api/media", async (req, res) => {
-  try {
-    const key = String(req.query.key || "");
-    if (!key || key.includes("..") || key.startsWith("/")) {
-      return res.status(400).json({ error: "Invalid media key" });
-    }
-    await b2DownloadStream(key, res);
-  } catch (error) {
-    console.error("MEDIA ERROR:", error.message);
-    if (!res.headersSent) res.status(404).json({ error: "Media not found" });
-  }
-});
+app.get(
+  "/api/media",
+  async (req, res) => {
+    try {
+      const key =
+        String(
+          req.query.key || ""
+        );
 
-// ============================================================
-// FREE APP DOWNLOAD
-// ============================================================
+      if (
+        !key ||
+        key.includes("..") ||
+        key.startsWith("/")
+      ) {
+        return res.status(400).json({
+          error:
+            "Invalid media key"
+        });
+      }
 
-app.get("/api/free-download/:id", async (req, res) => {
-  try {
-    const item = await AppModel.findOne({
-      _id: req.params.id,
-      published: true
-    }).lean();
-
-    if (!item) return res.status(404).json({ error: "App not found." });
-    if (item.accessType === "paid" && Number(item.price) > 0) {
-      return res.status(402).json({ error: "Payment required." });
-    }
-
-    if (item.appFileKey) {
-      await AppModel.updateOne(
-        { _id: item._id },
-        { $inc: { downloads: 1 } }
+      await b2DownloadStream(
+        key,
+        res
       );
-      const filename = String(item.appFileName || "app.apk")
-        .replace(/[^a-zA-Z0-9._-]/g, "_");
-      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-      return await b2DownloadStream(item.appFileKey, res);
+    } catch (error) {
+      console.error(
+        "MEDIA ERROR:",
+        error.message
+      );
+
+      if (!res.headersSent) {
+        res.status(404).json({
+          error:
+            "Media not found"
+        });
+      }
     }
-
-    if (item.downloadUrl) return res.redirect(item.downloadUrl);
-
-    return res.status(404).json({ error: "App file has not been uploaded." });
-  } catch (error) {
-    console.error("FREE DOWNLOAD ERROR:", error);
-    if (!res.headersSent) res.status(500).json({ error: "Could not download app." });
   }
-});
+);
 
 // ============================================================
-// ONE-TIME APP DOWNLOAD
+// FREE DOWNLOAD
 // ============================================================
 
-app.get("/api/access/download", async (req, res) => {
-  try {
-    const token = String(req.query.token || "");
-    if (!token) return res.status(401).json({ error: "Access token required" });
+app.get(
+  "/api/free-download/:id",
+  async (req, res) => {
+    try {
+      const item =
+        await AppModel.findOne({
+          _id:
+            req.params.id,
 
-    const access = await Access.findOneAndUpdate(
-      {
-        tokenHash: hashAccessToken(token),
-        type: "app",
-        expiresAt: { $gt: new Date() },
-        usedAt: null
-      },
-      { $set: { usedAt: new Date() } },
-      { new: true }
-    );
+          published:
+            true
+        }).lean();
 
-    if (!access) return res.status(403).json({ error: "Download token expired, invalid or already used." });
+      if (!item) {
+        return res.status(404).json({
+          error:
+            "App not found."
+        });
+      }
 
-    const item = await AppModel.findById(access.appId).lean();
-    if (!item) return res.status(404).json({ error: "App not found" });
+      if (
+        item.accessType ===
+        "paid" &&
+        Number(item.price) > 0
+      ) {
+        return res.status(402).json({
+          error:
+            "Payment required."
+        });
+      }
 
-    if (item.appFileKey || item.downloadUrl) {
+      if (item.appFileKey) {
+        await AppModel.updateOne(
+          {
+            _id:
+              item._id
+          },
+          {
+            $inc: {
+              downloads: 1
+            }
+          }
+        );
+
+        const filename =
+          String(
+            item.appFileName ||
+            "app.apk"
+          ).replace(
+            /[^a-zA-Z0-9._-]/g,
+            "_"
+          );
+
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="${filename}"`
+        );
+
+        return await b2DownloadStream(
+          item.appFileKey,
+          res
+        );
+      }
+
+      if (
+        item.downloadUrl
+      ) {
+        return res.redirect(
+          item.downloadUrl
+        );
+      }
+
+      return res.status(404).json({
+        error:
+          "App file has not been uploaded."
+      });
+    } catch (error) {
+      console.error(
+        "FREE DOWNLOAD ERROR:",
+        error
+      );
+
+      if (!res.headersSent) {
+        res.status(500).json({
+          error:
+            "Could not download app."
+        });
+      }
+    }
+  }
+);
+
+// ============================================================
+// PAID APP DOWNLOAD
+// ============================================================
+
+app.get(
+  "/api/access/download",
+  async (req, res) => {
+    try {
+      const token =
+        String(
+          req.query.token || ""
+        );
+
+      if (!token) {
+        return res.status(401).json({
+          error:
+            "Access token required"
+        });
+      }
+
+      const access =
+        await Access.findOneAndUpdate(
+          {
+            tokenHash:
+              hashAccessToken(
+                token
+              ),
+
+            type:
+              "app",
+
+            expiresAt: {
+              $gt:
+                new Date()
+            },
+
+            usedAt:
+              null
+          },
+
+          {
+            $set: {
+              usedAt:
+                new Date()
+            }
+          },
+
+          {
+            new:
+              true
+          }
+        );
+
+      if (!access) {
+        return res.status(403).json({
+          error:
+            "Download token expired, invalid or already used."
+        });
+      }
+
+      const item =
+        await AppModel.findById(
+          access.appId
+        ).lean();
+
+      if (!item) {
+        return res.status(404).json({
+          error:
+            "App not found"
+        });
+      }
+
       await AppModel.updateOne(
-        { _id: item._id },
-        { $inc: { downloads: 1 } }
+        {
+          _id:
+            item._id
+        },
+        {
+          $inc: {
+            downloads:
+              1
+          }
+        }
+      );
+
+      if (
+        item.appFileKey
+      ) {
+        const filename =
+          String(
+            item.appFileName ||
+            "app.apk"
+          ).replace(
+            /[^a-zA-Z0-9._-]/g,
+            "_"
+          );
+
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="${filename}"`
+        );
+
+        return await b2DownloadStream(
+          item.appFileKey,
+          res
+        );
+      }
+
+      if (
+        item.downloadUrl
+      ) {
+        return res.redirect(
+          item.downloadUrl
+        );
+      }
+
+      return res.status(404).json({
+        error:
+          "App file has not been uploaded by admin."
+      });
+    } catch (error) {
+      console.error(
+        "DOWNLOAD ERROR:",
+        error
+      );
+
+      if (!res.headersSent) {
+        res.status(500).json({
+          error:
+            "Could not download app."
+        });
+      }
+    }
+  }
+);
+
+// ============================================================
+// WEBSITE ACCESS
+// ============================================================
+
+app.get(
+  "/api/access/website",
+  async (req, res) => {
+    try {
+      const token =
+        String(
+          req.query.token || ""
+        );
+
+      if (!token) {
+        return res.status(401).send(
+          "Access token required."
+        );
+      }
+
+      const access =
+        await Access.findOneAndUpdate(
+          {
+            tokenHash:
+              hashAccessToken(
+                token
+              ),
+
+            type:
+              "website",
+
+            expiresAt: {
+              $gt:
+                new Date()
+            },
+
+            usedAt:
+              null
+          },
+
+          {
+            $set: {
+              usedAt:
+                new Date()
+            }
+          },
+
+          {
+            new:
+              true
+          }
+        );
+
+      if (!access) {
+        return res.status(403).send(
+          "Access token expired, invalid or already used."
+        );
+      }
+
+      const item =
+        await AppModel.findById(
+          access.appId
+        ).lean();
+
+      if (
+        !item ||
+        !item.websiteUrl
+      ) {
+        return res.status(404).send(
+          "Website link is not configured."
+        );
+      }
+
+      if (
+        !validHttpUrl(
+          item.websiteUrl
+        )
+      ) {
+        return res.status(400).send(
+          "Invalid website URL."
+        );
+      }
+
+      return res.redirect(
+        item.websiteUrl
+      );
+    } catch (error) {
+      console.error(
+        "WEBSITE ACCESS ERROR:",
+        error
+      );
+
+      return res.status(500).send(
+        "Could not open website."
       );
     }
-
-    if (item.appFileKey) {
-      const filename = String(item.appFileName || "app.apk")
-        .replace(/[^a-zA-Z0-9._-]/g, "_");
-      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-      return await b2DownloadStream(item.appFileKey, res);
-    }
-
-    if (item.downloadUrl) return res.redirect(item.downloadUrl);
-
-    return res.status(404).json({ error: "App file has not been uploaded by admin." });
-  } catch (error) {
-    console.error("DOWNLOAD ERROR:", error);
-    if (!res.headersSent) res.status(500).json({ error: "Could not download app." });
   }
-});
+);
 
 // ============================================================
-// ONE-TIME WEBSITE ACCESS
-// ============================================================
-
-app.get("/api/access/website", async (req, res) => {
-  try {
-    const token = String(req.query.token || "");
-    if (!token) return res.status(401).send("Access token required.");
-
-    const access = await Access.findOneAndUpdate(
-      {
-        tokenHash: hashAccessToken(token),
-        type: "website",
-        expiresAt: { $gt: new Date() },
-        usedAt: null
-      },
-      { $set: { usedAt: new Date() } },
-      { new: true }
-    );
-
-    if (!access) return res.status(403).send("Access token expired, invalid or already used.");
-
-    const item = await AppModel.findById(access.appId).lean();
-    if (!item || !item.websiteUrl) return res.status(404).send("Website link is not configured.");
-    if (!validHttpUrl(item.websiteUrl)) return res.status(400).send("Invalid website URL.");
-    return res.redirect(item.websiteUrl);
-  } catch (error) {
-    console.error("WEBSITE ACCESS ERROR:", error);
-    return res.status(500).send("Could not open website.");
-  }
-});
-
-// ============================================================
-// PROTECTED ACCESS CHECK
+// ACCESS CHECK
 // ============================================================
 
 app.get(
@@ -1465,21 +2446,27 @@ app.get(
   requireAccess,
   async (req, res) => {
     try {
-      const app =
+      const item =
         await AppModel.findById(
           req.access.appId
         ).lean();
 
-      if (!app) {
+      if (!item) {
         return res.status(404).json({
-          error: "App not found"
+          error:
+            "App not found"
         });
       }
 
       const destination =
-        req.access.type === "website"
-          ? app.websiteUrl
-          : app.downloadUrl;
+        req.access.type ===
+          "website"
+          ? item.websiteUrl
+          : (
+            item.appFileKey
+              ? "/api/access/download"
+              : item.downloadUrl
+          );
 
       if (!destination) {
         return res.status(404).json({
@@ -1489,9 +2476,14 @@ app.get(
       }
 
       res.json({
-        success: true,
-        type: req.access.type,
+        success:
+          true,
+
+        type:
+          req.access.type,
+
         destination,
+
         expiresAt:
           req.access.expiresAt
       });
@@ -1542,7 +2534,10 @@ app.post(
           admin.secretHash
         );
 
-      if (!passOk || !secretOk) {
+      if (
+        !passOk ||
+        !secretOk
+      ) {
         return res.status(401).json({
           error:
             "Invalid admin credentials"
@@ -1560,14 +2555,97 @@ app.post(
       console.error(error);
 
       res.status(500).json({
-        error: "Login failed"
+        error:
+          "Login failed"
       });
     }
   }
 );
 
 // ============================================================
-// ADMIN - ALL APPS
+// ADMIN B2 STATUS
+// ============================================================
+
+app.get(
+  "/api/admin/b2-status",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const config =
+        b2ConfigStatus();
+
+      if (!config.configured) {
+        return res.status(503).json({
+          ok:
+            false,
+
+          ...config,
+
+          error:
+            "B2 environment variables are incomplete."
+        });
+      }
+
+      const auth =
+        await b2Authorize(
+          true
+        );
+
+      const bucket =
+        await b2GetBucket(
+          true
+        );
+
+      return res.json({
+        ok:
+          true,
+
+        configured:
+          true,
+
+        keyIdPresent:
+          true,
+
+        applicationKeyPresent:
+          true,
+
+        bucketName:
+          bucket.bucketName,
+
+        bucketId:
+          bucket.bucketId,
+
+        apiUrl:
+          auth.apiUrl,
+
+        downloadUrl:
+          auth.downloadUrl,
+
+        message:
+          "Backblaze B2 authorization and bucket configuration are working."
+      });
+    } catch (error) {
+      console.error(
+        "B2 STATUS ERROR:",
+        error
+      );
+
+      return res.status(502).json({
+        ok:
+          false,
+
+        ...b2ConfigStatus(),
+
+        error:
+          error.message ||
+          "Backblaze B2 connection failed."
+      });
+    }
+  }
+);
+
+// ============================================================
+// ADMIN APPS
 // ============================================================
 
 app.get(
@@ -1578,7 +2656,8 @@ app.get(
       const apps =
         await AppModel.find()
           .sort({
-            createdAt: -1
+            createdAt:
+              -1
           })
           .lean();
 
@@ -1593,7 +2672,7 @@ app.get(
 );
 
 // ============================================================
-// ADMIN - CREATE APP
+// CREATE APP
 // ============================================================
 
 app.post(
@@ -1602,11 +2681,14 @@ app.post(
   async (req, res) => {
     try {
       const body =
-        normalizeAppBody(req.body);
+        normalizeAppBody(
+          req.body
+        );
 
       if (!body.name) {
         return res.status(400).json({
-          error: "App name is required"
+          error:
+            "App name is required"
         });
       }
 
@@ -1625,9 +2707,13 @@ app.post(
       }
 
       const item =
-        await AppModel.create(body);
+        await AppModel.create(
+          body
+        );
 
-      res.status(201).json(item);
+      res.status(201).json(
+        item
+      );
     } catch (error) {
       console.error(error);
 
@@ -1641,7 +2727,7 @@ app.post(
 );
 
 // ============================================================
-// ADMIN - UPDATE APP
+// UPDATE APP
 // ============================================================
 
 app.put(
@@ -1650,7 +2736,9 @@ app.put(
   async (req, res) => {
     try {
       const body =
-        normalizeAppBody(req.body);
+        normalizeAppBody(
+          req.body
+        );
 
       if (
         !validHttpUrl(
@@ -1671,14 +2759,18 @@ app.put(
           req.params.id,
           body,
           {
-            new: true,
-            runValidators: true
+            new:
+              true,
+
+            runValidators:
+              true
           }
         );
 
       if (!item) {
         return res.status(404).json({
-          error: "App not found"
+          error:
+            "App not found"
         });
       }
 
@@ -1694,7 +2786,7 @@ app.put(
 );
 
 // ============================================================
-// ADMIN - DELETE APP
+// DELETE APP
 // ============================================================
 
 app.delete(
@@ -1707,11 +2799,13 @@ app.delete(
       );
 
       await Access.deleteMany({
-        appId: req.params.id
+        appId:
+          req.params.id
       });
 
       res.json({
-        success: true
+        success:
+          true
       });
     } catch {
       res.status(400).json({
@@ -1723,67 +2817,185 @@ app.delete(
 );
 
 // ============================================================
-// ADMIN - BACKBLAZE B2 UPLOAD
+// B2 UPLOAD
 // ============================================================
 
-const uploadAll = multer({
-  storage,
-  limits: { fileSize: 300 * 1024 * 1024 },
-  fileFilter: function (req, file, cb) {
-    const kind = String(req.body.kind || "");
-    const imageOk = allowedImageTypes.includes(file.mimetype);
-    const apkOk =
-      file.mimetype === "application/vnd.android.package-archive" ||
-      /\\.apk$/i.test(file.originalname);
+const uploadAll =
+  multer({
+    storage,
 
-    if (["logo", "banner", "screenshot"].includes(kind) && !imageOk) {
-      return cb(new Error("Only JPG, PNG, WEBP and GIF images are allowed."));
+    limits: {
+      fileSize:
+        300 * 1024 * 1024
+    },
+
+    fileFilter:
+      function (
+        req,
+        file,
+        cb
+      ) {
+        const kind =
+          String(
+            req.body.kind ||
+            ""
+          );
+
+        const imageOk =
+          allowedImageTypes.includes(
+            file.mimetype
+          );
+
+        const apkOk =
+          file.mimetype ===
+          "application/vnd.android.package-archive" ||
+          /\.apk$/i.test(
+            file.originalname
+          );
+
+        if (
+          [
+            "logo",
+            "banner",
+            "screenshot"
+          ].includes(kind) &&
+          !imageOk
+        ) {
+          return cb(
+            new Error(
+              "Only JPG, PNG, WEBP and GIF images are allowed."
+            )
+          );
+        }
+
+        if (
+          kind === "apk" &&
+          !apkOk
+        ) {
+          return cb(
+            new Error(
+              "Only APK files are allowed."
+            )
+          );
+        }
+
+        if (
+          ![
+            "logo",
+            "banner",
+            "screenshot",
+            "apk"
+          ].includes(kind)
+        ) {
+          return cb(
+            new Error(
+              "Invalid upload type."
+            )
+          );
+        }
+
+        cb(
+          null,
+          true
+        );
+      }
+  });
+
+app.post(
+  "/api/admin/upload",
+  requireAdmin,
+  uploadAll.single("file"),
+  async (req, res) => {
+    let tempPath =
+      "";
+
+    try {
+      if (!b2Configured()) {
+        return res.status(503).json({
+          error:
+            "Backblaze B2 is not configured on the server."
+        });
+      }
+
+      if (!req.file) {
+        return res.status(400).json({
+          error:
+            "File is required."
+        });
+      }
+
+      tempPath =
+        req.file.path;
+
+      const kind =
+        String(
+          req.body.kind ||
+          "file"
+        );
+
+      const folder =
+        kind === "apk"
+          ? "apps"
+          : `images/${kind}`;
+
+      const fileName =
+        `${folder}/${Date.now()}-${crypto.randomBytes(6).toString("hex")}-${b2SafeName(req.file.originalname)}`;
+
+      const uploaded =
+        await b2UploadFile(
+          tempPath,
+          fileName,
+          req.file.mimetype
+        );
+
+      res.json({
+        success:
+          true,
+
+        kind,
+
+        key:
+          uploaded.fileName,
+
+        url:
+          `/api/media?key=${encodeURIComponent(
+            uploaded.fileName
+          )}`,
+
+        fileName:
+          req.file.originalname,
+
+        mime:
+          uploaded.contentType,
+
+        size:
+          uploaded.size
+      });
+    } catch (error) {
+      console.error(
+        "B2 UPLOAD ERROR:",
+        error
+      );
+
+      res.status(400).json({
+        error:
+          error.message ||
+          "Backblaze upload failed."
+      });
+    } finally {
+      if (tempPath) {
+        fs.promises
+          .unlink(tempPath)
+          .catch(
+            () => { }
+          );
+      }
     }
-    if (kind === "apk" && !apkOk) {
-      return cb(new Error("Only APK files are allowed."));
-    }
-    if (!["logo", "banner", "screenshot", "apk"].includes(kind)) {
-      return cb(new Error("Invalid upload type."));
-    }
-    cb(null, true);
   }
-});
-
-app.post("/api/admin/upload", requireAdmin, uploadAll.single("file"), async (req, res) => {
-  let tempPath = "";
-  try {
-    if (!b2Configured()) {
-      return res.status(503).json({ error: "Backblaze B2 is not configured on the server." });
-    }
-    if (!req.file) return res.status(400).json({ error: "File is required." });
-
-    tempPath = req.file.path;
-    const kind = String(req.body.kind || "file");
-    const folder = kind === "apk" ? "apps" : `images/${kind}`;
-    const fileName =
-      `${folder}/${Date.now()}-${crypto.randomBytes(6).toString("hex")}-${b2SafeName(req.file.originalname)}`;
-
-    const uploaded = await b2UploadFile(tempPath, fileName, req.file.mimetype);
-
-    res.json({
-      success: true,
-      kind,
-      key: uploaded.fileName,
-      url: `/api/media?key=${encodeURIComponent(uploaded.fileName)}`,
-      fileName: req.file.originalname,
-      mime: uploaded.contentType,
-      size: uploaded.size
-    });
-  } catch (error) {
-    console.error("B2 UPLOAD ERROR:", error);
-    res.status(400).json({ error: error.message || "Backblaze upload failed." });
-  } finally {
-    if (tempPath) fs.promises.unlink(tempPath).catch(() => {});
-  }
-});
+);
 
 // ============================================================
-// ADMIN - ORDERS
+// ADMIN ORDERS
 // ============================================================
 
 app.get(
@@ -1794,12 +3006,15 @@ app.get(
       const orders =
         await Order.find()
           .sort({
-            createdAt: -1
+            createdAt:
+              -1
           })
           .limit(500)
           .lean();
 
-      res.json(orders);
+      res.json(
+        orders
+      );
     } catch {
       res.status(500).json({
         error:
@@ -1810,7 +3025,7 @@ app.get(
 );
 
 // ============================================================
-// ADMIN - STATS
+// ADMIN STATS
 // ============================================================
 
 app.get(
@@ -1829,17 +3044,23 @@ app.get(
           Order.countDocuments(),
 
           Order.find({
-            status: "paid"
+            status:
+              "paid"
           }).lean()
         ]);
 
       const revenue =
         paid.reduce(
-          (sum, order) =>
+          (
+            sum,
+            order
+          ) =>
             sum +
             Number(
-              order.amount || 0
+              order.amount ||
+              0
             ),
+
           0
         );
 
@@ -1847,9 +3068,12 @@ app.get(
         await AppModel.aggregate([
           {
             $group: {
-              _id: null,
+              _id:
+                null,
+
               total: {
-                $sum: "$downloads"
+                $sum:
+                  "$downloads"
               }
             }
           }
@@ -1866,7 +3090,9 @@ app.get(
         revenue,
 
         downloads:
-          downloads[0]?.total || 0
+          downloads[0]
+            ?.total ||
+          0
       });
     } catch {
       res.status(500).json({
@@ -1878,7 +3104,7 @@ app.get(
 );
 
 // ============================================================
-// ADMIN - CUSTOMERS / BUYERS
+// ADMIN CUSTOMERS
 // ============================================================
 
 app.get(
@@ -1892,12 +3118,15 @@ app.get(
             "appName amount status customerName customerEmail customerPhone razorpayPaymentId createdAt"
           )
           .sort({
-            createdAt: -1
+            createdAt:
+              -1
           })
           .limit(500)
           .lean();
 
-      res.json(customers);
+      res.json(
+        customers
+      );
     } catch {
       res.status(500).json({
         error:
@@ -1908,43 +3137,123 @@ app.get(
 );
 
 // ============================================================
-// ADMIN - WEBSITE SETTINGS
+// ADMIN WEBSITE SETTINGS
 // ============================================================
 
-app.get("/api/admin/settings", requireAdmin, async (req, res) => {
-  const settings = await Settings.findOne({ key: "main" }).lean();
-  res.json(settings || {
-    key: "main",
-    title: "Prep Master",
-    tagline: "LEARN • PREPARE • SUCCEED"
-  });
-});
+app.get(
+  "/api/admin/settings",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const settings =
+        await Settings.findOne({
+          key:
+            "main"
+        }).lean();
 
-app.put("/api/admin/settings", requireAdmin, async (req, res) => {
-  try {
-    const title = String(req.body.title || "Prep Master").trim().slice(0, 100);
-    const tagline = String(req.body.tagline || "LEARN • PREPARE • SUCCEED").trim().slice(0, 180);
+      res.json(
+        settings || {
+          key:
+            "main",
 
-    const settings = await Settings.findOneAndUpdate(
-      { key: "main" },
-      { key: "main", title, tagline },
-      { upsert: true, new: true, runValidators: true }
-    ).lean();
+          title:
+            "Prep Master",
 
-    res.json(settings);
-  } catch (error) {
-    res.status(400).json({ error: error.message || "Could not save website settings." });
+          tagline:
+            "LEARN • PREPARE • SUCCEED"
+        }
+      );
+    } catch {
+      res.status(500).json({
+        error:
+          "Unable to load website settings."
+      });
+    }
   }
-});
+);
+
+app.put(
+  "/api/admin/settings",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const title =
+        String(
+          req.body.title ||
+          "Prep Master"
+        )
+          .trim()
+          .slice(
+            0,
+            100
+          );
+
+      const tagline =
+        String(
+          req.body.tagline ||
+          "LEARN • PREPARE • SUCCEED"
+        )
+          .trim()
+          .slice(
+            0,
+            180
+          );
+
+      const settings =
+        await Settings.findOneAndUpdate(
+          {
+            key:
+              "main"
+          },
+
+          {
+            key:
+              "main",
+
+            title,
+
+            tagline
+          },
+
+          {
+            upsert:
+              true,
+
+            new:
+              true,
+
+            runValidators:
+              true
+          }
+        ).lean();
+
+      res.json(
+        settings
+      );
+    } catch (error) {
+      res.status(400).json({
+        error:
+          error.message ||
+          "Could not save website settings."
+      });
+    }
+  }
+);
 
 // ============================================================
 // UPLOAD ERROR HANDLER
 // ============================================================
 
 app.use(
-  (err, req, res, next) => {
+  (
+    err,
+    req,
+    res,
+    next
+  ) => {
     if (
-      err instanceof multer.MulterError
+      err instanceof
+      multer.MulterError
     ) {
       return res.status(400).json({
         error:
@@ -1953,7 +3262,9 @@ app.use(
     }
 
     if (err) {
-      console.error(err);
+      console.error(
+        err
+      );
 
       return res.status(400).json({
         error:
@@ -1967,29 +3278,41 @@ app.use(
 );
 
 // ============================================================
-// STATIC FILES
+// STATIC
 // ============================================================
 
 app.use(
   "/uploads",
-  express.static(uploadsDir, {
-    maxAge: "1d"
-  })
+  express.static(
+    uploadsDir,
+    {
+      maxAge:
+        "1d"
+    }
+  )
 );
 
 app.use(
-  express.static(publicDir, {
-    extensions: ["html"]
-  })
+  express.static(
+    publicDir,
+    {
+      extensions: [
+        "html"
+      ]
+    }
+  )
 );
 
 // ============================================================
-// SPA / HTML FALLBACK
+// SPA FALLBACK
 // ============================================================
 
 app.get(
   "*splat",
-  (req, res) => {
+  (
+    req,
+    res
+  ) => {
     res.sendFile(
       path.join(
         publicDir,
@@ -2000,20 +3323,33 @@ app.get(
 );
 
 // ============================================================
-// ADMIN INITIALIZATION
+// INITIALIZATION
 // ============================================================
 
 async function ensureSettings() {
   await Settings.findOneAndUpdate(
-    { key: "main" },
+    {
+      key:
+        "main"
+    },
+
     {
       $setOnInsert: {
-        key: "main",
-        title: "Prep Master",
-        tagline: "LEARN • PREPARE • SUCCEED"
+        key:
+          "main",
+
+        title:
+          "Prep Master",
+
+        tagline:
+          "LEARN • PREPARE • SUCCEED"
       }
     },
-    { upsert: true }
+
+    {
+      upsert:
+        true
+    }
   );
 }
 
@@ -2055,14 +3391,21 @@ async function ensureAdmin() {
     {
       username
     },
+
     {
       username,
+
       passwordHash,
+
       secretHash
     },
+
     {
-      upsert: true,
-      new: true
+      upsert:
+        true,
+
+      new:
+        true
     }
   );
 
@@ -2077,18 +3420,22 @@ async function ensureAdmin() {
 
 async function ensureDemoApps() {
   if (
-    await AppModel.countDocuments() > 0
+    await AppModel.countDocuments() >
+    0
   ) {
     return;
   }
 
   await AppModel.insertMany([
     {
-      name: "Study IQ",
+      name:
+        "Study IQ",
 
-      developer: "LALIT",
+      developer:
+        "LALIT",
 
-      category: "Education",
+      category:
+        "Education",
 
       description:
         "Competitive exam preparation, classes and study material.",
@@ -2107,7 +3454,8 @@ async function ensureDemoApps() {
       banner:
         "https://placehold.co/1400x500/07111a/facc15?text=STUDY+IQ",
 
-      price: 0,
+      price:
+        0,
 
       websiteUrl:
         "https://example.com",
@@ -2115,19 +3463,26 @@ async function ensureDemoApps() {
       downloadUrl:
         "https://example.com",
 
-      accessType: "free",
+      accessType:
+        "free",
 
-      validity: "Lifetime",
+      validity:
+        "Lifetime",
 
-      rating: 4.8,
+      rating:
+        4.8,
 
-      downloads: 23000,
+      downloads:
+        23000,
 
-      featured: true,
+      featured:
+        true,
 
-      trending: true,
+      trending:
+        true,
 
-      published: true
+      published:
+        true
     },
 
     {
@@ -2153,7 +3508,8 @@ async function ensureDemoApps() {
       banner:
         "https://placehold.co/1400x700/08121d/facc15?text=UPPCS+2026",
 
-      price: 799,
+      price:
+        799,
 
       websiteUrl:
         "https://example.com",
@@ -2161,19 +3517,26 @@ async function ensureDemoApps() {
       downloadUrl:
         "https://example.com",
 
-      accessType: "paid",
+      accessType:
+        "paid",
 
-      validity: "Lifetime",
+      validity:
+        "Lifetime",
 
-      rating: 4.9,
+      rating:
+        4.9,
 
-      downloads: 0,
+      downloads:
+        0,
 
-      featured: true,
+      featured:
+        true,
 
-      trending: true,
+      trending:
+        true,
 
-      published: true
+      published:
+        true
     }
   ]);
 
@@ -2183,12 +3546,14 @@ async function ensureDemoApps() {
 }
 
 // ============================================================
-// DATABASE + SERVER
+// START SERVER
 // ============================================================
 
 async function startServer() {
   try {
-    if (!process.env.MONGODB_URI) {
+    if (
+      !process.env.MONGODB_URI
+    ) {
       throw new Error(
         "MONGODB_URI is missing"
       );
